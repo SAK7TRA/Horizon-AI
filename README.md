@@ -1,5 +1,14 @@
 # Horizon AI
 
+<p align="center">
+  <img src="assets/horizon-ai-showcase.png" alt="Horizon AI — Self-Hosted AI Platform" width="100%">
+</p>
+
+<p align="center">
+  <strong>Build · Integrate · Deploy · Automate</strong>
+</p>
+
+
 Horizon AI is a self-hosted AI platform that connects a custom WebUI to
 [OmniRoute](https://github.com/cheaperinference/omniroute) for provider management
 and OpenAI-compatible model routing.
