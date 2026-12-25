@@ -1,0 +1,103 @@
+#!/usr/bin/python3
+"""Independent supervisor for the Horizon AI WebUI Quick Tunnel."""
+from __future__ import annotations
+import os, signal, subprocess, sys, time
+from pathlib import Path
+LIB_DIR = Path("/usr/local/lib/horizon-ai/webui")
+sys.path.insert(0, str(LIB_DIR))
+sys.path.insert(0, "/usr/local/lib/horizon-ai")
+from horizon_ai_webui_health import URL_RE, check, local_ready, STEADY_INTERVAL
+from horizon_ai_retry import NotifierRetry
+ORIGIN = os.environ.get("HORIZON_AI_WEBUI_ORIGIN", "http://127.0.0.1:3001").rstrip("/")
+CLOUDFLARED = os.environ.get("CLOUDFLARED_BIN", "/usr/local/bin/cloudflared")
+NOTIFIER = os.environ.get("HORIZON_AI_WEBUI_NOTIFIER", str(LIB_DIR / "horizon_ai_webui_notify.py"))
+LOG = Path(os.environ.get("HORIZON_AI_WEBUI_LOG", "/var/log/horizon-ai/webui-tunnel.log"))
+CLOUDFLARED_LOG = Path(os.environ.get("HORIZON_AI_WEBUI_CLOUDFLARED_LOG", "/var/log/horizon-ai/webui-cloudflared.log"))
+NOTIFIER_LOG = Path(os.environ.get("HORIZON_AI_WEBUI_NOTIFY_LOG", "/var/log/horizon-ai/webui-notify.log"))
+SENDER = os.environ.get("HORIZON_AI_WEBUI_SENDER", os.environ.get("HORIZON_AI_SENDER", "")).strip()
+RECIPIENTS_FILE = os.environ.get("HORIZON_AI_WEBUI_RECIPIENTS_FILE", "/etc/horizon-ai/webui-recipients.txt")
+SMTP_CONFIG = os.environ.get("HORIZON_AI_SMTP_CONFIG", "/etc/horizon-ai/msmtprc")
+SMTP_ACCOUNT = os.environ.get("HORIZON_AI_SMTP_ACCOUNT", "horizon-ai")
+STATE_DIR = os.environ.get("HORIZON_AI_WEBUI_STATE_DIR", "/var/lib/horizon-ai/webui-tunnel-state")
+STOPPING = False
+def log(message):
+    line = f"[{time.strftime('%Y-%m-%dT%H:%M:%S%z')}] {message}"; print(line, flush=True)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as stream: stream.write(line + "\n")
+def process_start_time(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        return fields[19] if fields[0] not in ("Z", "X") else None
+    except (OSError, IndexError): return None
+def terminate(proc, timeout=10):
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try: proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            proc.wait(timeout=5)
+def stop_handler(_sig, _frame):
+    global STOPPING; STOPPING = True
+signal.signal(signal.SIGTERM, stop_handler); signal.signal(signal.SIGINT, stop_handler)
+def launch_notifier(url, tunnel, start):
+    NOTIFIER_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with NOTIFIER_LOG.open("a") as output:
+        return subprocess.Popen(["/usr/bin/python3", NOTIFIER, "--url", url, "--pid", str(tunnel.pid), "--start", start, "--sender", SENDER, "--recipients-file", RECIPIENTS_FILE, "--smtp-config", SMTP_CONFIG, "--smtp-account", SMTP_ACCOUNT, "--state-dir", STATE_DIR], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+def run_tunnel():
+    LOG.parent.mkdir(parents=True, exist_ok=True); CLOUDFLARED_LOG.parent.mkdir(parents=True, exist_ok=True); backoff = 5
+    while not STOPPING:
+        while not STOPPING and not local_ready(ORIGIN): log("Horizon AI local root/login check not ready; retrying in 5s."); time.sleep(5)
+        if STOPPING: break
+        log("Horizon AI ready; starting independent WebUI Quick Tunnel.")
+        with CLOUDFLARED_LOG.open("w") as cloud_log:
+            tunnel = subprocess.Popen([CLOUDFLARED, "tunnel", "--no-autoupdate", "--url", ORIGIN], stdin=subprocess.DEVNULL, stdout=cloud_log, stderr=subprocess.STDOUT, start_new_session=True)
+            url = None; deadline = time.monotonic() + 180
+            while time.monotonic() < deadline and tunnel.poll() is None and not STOPPING:
+                try: content = CLOUDFLARED_LOG.read_text(errors="replace")
+                except OSError: content = ""
+                import re
+                for candidate in reversed(re.findall(r"https://[A-Za-z0-9-]+\.trycloudflare\.com(?=$|[\s/])", content)):
+                    if URL_RE.fullmatch(candidate): url = candidate; break
+                if url: break
+                time.sleep(2)
+            if not url:
+                log("Cloudflared did not provide a valid Quick Tunnel URL."); terminate(tunnel)
+                if not STOPPING: log(f"Retrying tunnel creation in {backoff}s."); time.sleep(backoff); backoff = min(backoff * 2, 300)
+                continue
+            start = process_start_time(tunnel.pid)
+            if not start: log("Could not establish Cloudflared process identity; terminating connector."); terminate(tunnel); continue
+            host = URL_RE.fullmatch(url).group(1).lower(); log(f"Quick Tunnel URL detected: {url}")
+            notifier = None; retry = NotifierRetry()
+            try:
+                if SENDER:
+                    notifier = launch_notifier(url, tunnel, start)
+                    log(f"Notification worker started with PID {notifier.pid}.")
+                else:
+                    retry.finished = True
+                    log("HORIZON_AI_WEBUI_SENDER is unset; WebUI email notifications are disabled.")
+            except OSError as exc:
+                retry.initial_failure(time.monotonic())
+                log(f"Initial notification worker launch failed: {exc}")
+            next_health = time.monotonic()
+            while tunnel.poll() is None and not STOPPING:
+                if notifier is not None and notifier.poll() is not None:
+                    rc = notifier.returncode; notifier = None; now = time.monotonic(); retry.worker_exited(rc, now)
+                    if rc == 0: log("Notification worker completed; no restart required.")
+                    else: log(f"Notification worker exited with code {rc}; retry in {int(retry.retry_at-now)}s.")
+                if SENDER and notifier is None and retry.due(time.monotonic()):
+                    try: notifier = launch_notifier(url, tunnel, start); retry.restart_succeeded(); log(f"Notification worker restarted with PID {notifier.pid}.")
+                    except OSError as exc: now = time.monotonic(); retry.restart_failed(now); log(f"Notification worker restart failed: {exc}; retry in {int(retry.retry_at-now)}s.")
+                if time.monotonic() >= next_health:
+                    ok, reason = check(host)
+                    log(f"Public WebUI endpoint healthy: {reason}" if ok else f"Public endpoint temporarily unhealthy: {reason}; keeping connector alive.")
+                    next_health = time.monotonic() + STEADY_INTERVAL
+                time.sleep(1)
+            terminate(notifier, timeout=5)
+            if STOPPING: terminate(tunnel); break
+            log("Cloudflared connector exited; creating a replacement after backoff."); backoff = min(backoff * 2, 300); time.sleep(backoff)
+    log("WebUI tunnel supervisor stopped."); return 0
+if __name__ == "__main__": raise SystemExit(run_tunnel())

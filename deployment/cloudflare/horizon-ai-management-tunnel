@@ -1,0 +1,194 @@
+#!/usr/bin/python3
+"""Supervise one Horizon AI Cloudflare Quick Tunnel without coupling mail failures to it."""
+from __future__ import annotations
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+LIB_DIR = Path("/usr/local/lib/horizon-ai")
+sys.path.insert(0, str(LIB_DIR))
+from horizon_ai_health import URL_RE, check, verify, STEADY_INTERVAL
+from horizon_ai_retry import NotifierRetry
+
+ORIGIN = os.environ.get("HORIZON_AI_MANAGEMENT_ORIGIN", "http://127.0.0.1:20128").rstrip("/")
+CLOUDFLARED = os.environ.get("CLOUDFLARED_BIN", "/usr/local/bin/cloudflared")
+NOTIFIER = os.environ.get("HORIZON_AI_NOTIFIER", str(LIB_DIR / "horizon_ai_notify.py"))
+LOG = Path(os.environ.get("HORIZON_AI_MANAGEMENT_LOG", "/var/log/horizon-ai/management-tunnel.log"))
+CLOUDFLARED_LOG = Path(os.environ.get("HORIZON_AI_CLOUDFLARED_LOG", "/var/log/horizon-ai/management-cloudflared.log"))
+NOTIFIER_LOG = Path(os.environ.get("HORIZON_AI_NOTIFY_LOG", "/var/log/horizon-ai/management-notify.log"))
+SENDER = os.environ.get("HORIZON_AI_SENDER", "").strip()
+RECIPIENTS_FILE = os.environ.get("HORIZON_AI_RECIPIENTS_FILE", "/etc/horizon-ai/management-recipients.txt")
+SMTP_CONFIG = os.environ.get("HORIZON_AI_SMTP_CONFIG", "/etc/horizon-ai/msmtprc")
+SMTP_ACCOUNT = os.environ.get("HORIZON_AI_SMTP_ACCOUNT", "horizon-ai")
+STATE_DIR = os.environ.get("HORIZON_AI_STATE_DIR", "/etc/horizon-ai/management-state")
+
+def log(message):
+    line = f"[{time.strftime('%Y-%m-%dT%H:%M:%S%z')}] {message}"
+    print(line, flush=True)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(line + "\n")
+
+def local_ready():
+    try:
+        p = subprocess.run(["/usr/bin/curl", "-q", "--silent", "--fail",
+                            "--noproxy", "*", "--max-time", "5", ORIGIN + "/login"],
+                           capture_output=True, timeout=7, check=False)
+        return p.returncode == 0 and b"OmniRoute" in p.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def terminate(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+def run():
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    CLOUDFLARED_LOG.parent.mkdir(parents=True, exist_ok=True)
+    backoff = 5
+    stopping = False
+    def stop(_sig, _frame):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    while not stopping:
+        while not stopping and not local_ready():
+            log("OmniRoute local login endpoint not ready; retrying in 5s.")
+            time.sleep(5)
+        if stopping:
+            break
+        log("OmniRoute ready; starting management Quick Tunnel.")
+        with CLOUDFLARED_LOG.open("w") as cloudlog:
+            tunnel = subprocess.Popen([CLOUDFLARED, "tunnel", "--no-autoupdate",
+                                       "--url", ORIGIN], stdout=cloudlog,
+                                      stderr=subprocess.STDOUT, start_new_session=True)
+            url = None
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline and tunnel.poll() is None and not stopping:
+                try:
+                    data = CLOUDFLARED_LOG.read_text(errors="replace")
+                except OSError:
+                    data = ""
+                found = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", data)
+                if found:
+                    candidate = found[-1]
+                    if URL_RE.fullmatch(candidate):
+                        url = candidate
+                        break
+                time.sleep(2)
+            if not url:
+                log("Cloudflared did not provide a valid URL; terminating this connector.")
+                terminate(tunnel)
+                if not stopping:
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 300)
+                continue
+
+            host = URL_RE.fullmatch(url).group(1).lower()
+            start = None
+            try:
+                fields = Path(f"/proc/{tunnel.pid}/stat").read_text().rsplit(") ", 1)[1].split()
+                start = fields[19]
+            except (OSError, IndexError):
+                pass
+            if not start:
+                terminate(tunnel)
+                continue
+
+            log(f"Quick Tunnel URL detected: {url}")
+            # Notification worker failures must not terminate Cloudflared.
+            notifier = None
+            notifier_retry = NotifierRetry()
+            notifications_enabled = bool(SENDER)
+            if not notifications_enabled:
+                log("HORIZON_AI_SENDER is unset; email notifications are disabled.")
+            try:
+                if notifications_enabled:
+                    with NOTIFIER_LOG.open("a") as notify_log:
+                        notifier = subprocess.Popen([
+                            "/usr/bin/python3", NOTIFIER, "--url", url,
+                            "--pid", str(tunnel.pid), "--start", start,
+                            "--sender", SENDER, "--recipients-file", RECIPIENTS_FILE,
+                            "--smtp-config", SMTP_CONFIG, "--smtp-account", SMTP_ACCOUNT,
+                            "--state-dir", STATE_DIR
+                        ], stdin=subprocess.DEVNULL, stdout=notify_log,
+                           stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as exc:
+                notifier_retry.initial_failure(time.monotonic())
+                log(f"Initial notification worker launch failed: {exc}")
+                log("Initial notification worker retry scheduled in 5s.")
+            # Public health failures never cause tunnel recreation.
+            next_health = time.monotonic()
+            public_failures = 0
+            while tunnel.poll() is None and not stopping:
+                if notifier is not None and notifier.poll() is not None:
+                    notifier_rc = notifier.returncode
+                    notifier = None
+                    now = time.monotonic()
+                    notifier_retry.worker_exited(notifier_rc, now)
+                    if notifier_rc == 0:
+                        log("Notification worker completed successfully; no restart needed.")
+                    else:
+                        delay = int(notifier_retry.retry_at - now)
+                        log(f"Notification worker exited unexpectedly (code {notifier_rc}).")
+                        log(f"Notification worker retry scheduled in {delay}s.")
+                if notifications_enabled and notifier is None and notifier_retry.due(time.monotonic()):
+                    try:
+                        with NOTIFIER_LOG.open("a") as notify_log:
+                            notifier = subprocess.Popen([
+                                "/usr/bin/python3", NOTIFIER, "--url", url,
+                                "--pid", str(tunnel.pid), "--start", start,
+                                "--sender", SENDER, "--recipients-file", RECIPIENTS_FILE,
+                                "--smtp-config", SMTP_CONFIG, "--smtp-account", SMTP_ACCOUNT,
+                                "--state-dir", STATE_DIR
+                            ], stdin=subprocess.DEVNULL, stdout=notify_log,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+                        log("Notification worker restarted for the existing tunnel.")
+                        notifier_retry.restart_succeeded()
+                    except OSError as exc:
+                        now = time.monotonic()
+                        notifier_retry.restart_failed(now)
+                        delay = int(notifier_retry.retry_at - now)
+                        log(f"Could not restart notification worker: {exc}")
+                        log(f"Notification worker retry scheduled in {delay}s.")
+                if time.monotonic() >= next_health:
+                    ok, reason = check(host)
+                    if ok:
+                        if public_failures:
+                            log(f"Public endpoint recovered: {reason}")
+                        else:
+                            log("Public endpoint health check passed.")
+                        public_failures = 0
+                    else:
+                        public_failures += 1
+                        log(f"Public endpoint temporarily unhealthy ({public_failures} checks): {reason}; keeping connector alive.")
+                    next_health = time.monotonic() + STEADY_INTERVAL
+                time.sleep(1)
+            if notifier is not None and notifier.poll() is None:
+                notifier.terminate()
+                try:
+                    notifier.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    notifier.kill()
+            if stopping:
+                terminate(tunnel)
+                break
+            log("Cloudflared connector exited; starting a new tunnel after backoff.")
+            backoff = min(backoff * 2, 300)
+            time.sleep(backoff)
+    log("Management tunnel supervisor stopped.")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(run())

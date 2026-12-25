@@ -1,0 +1,24 @@
+[Unit]
+Description=Horizon AI WebUI Cloudflare Quick Tunnel
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+EnvironmentFile=-/etc/horizon-ai/webui.env
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/sbin/horizon-ai-webui-tunnel
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/horizon-ai/webui-tunnel-state /var/log/horizon-ai
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+services:
+  webui:
+    image: "${WEBUI_IMAGE:-horizon-ai:0.14.3-custom5}"
+    container_name: horizon-ai-webui
+    restart: unless-stopped
+    ports:
+      - "${WEBUI_PORT:-3001}:8080"
+    environment:
+      OPENAI_API_BASE_URL: "http://omniroute:20128/v1"
+      WEBUI_AUTH: "true"
+      ENABLE_SIGNUP: "false"
+    env_file:
+      - .env
+    volumes:
+      - "${WEBUI_DATA_DIR:-./data}:/app/backend/data"
+    networks:
+      - horizon-ai
+
+networks:
+  horizon-ai:
+    external: true
+    name: horizon-ai_default

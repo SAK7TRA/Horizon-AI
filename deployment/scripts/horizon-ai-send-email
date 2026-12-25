@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+RECIPIENT_FILE="${HORIZON_AI_RECIPIENTS_FILE:-/etc/horizon-ai/management-recipients.txt}"
+SMTP_CONFIG="${HORIZON_AI_SMTP_CONFIG:-/etc/horizon-ai/msmtprc}"
+SMTP_ACCOUNT="${HORIZON_AI_SMTP_ACCOUNT:-horizon-ai}"
+SENDER="${HORIZON_AI_SENDER:-}"
+
+[[ $# -eq 2 ]] || { echo "Usage: horizon-ai-send-email SUBJECT BODY" >&2; exit 2; }
+SUBJECT="$1"
+BODY="$2"
+
+[[ "$SUBJECT" != *$'\n'* && "$SUBJECT" != *$'\r'* ]] || { echo "Invalid subject." >&2; exit 2; }
+[[ "$SENDER" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}$ ]] || {
+    echo "Set a valid HORIZON_AI_SENDER in the protected environment." >&2
+    exit 1
+}
+[[ -r "$RECIPIENT_FILE" && -r "$SMTP_CONFIG" ]] || {
+    echo "Recipient list or SMTP configuration unavailable." >&2
+    exit 1
+}
+command -v msmtp >/dev/null 2>&1 || { echo "msmtp is not installed." >&2; exit 1; }
+
+sent=0
+failed=0
+while IFS= read -r recipient || [[ -n "$recipient" ]]; do
+    recipient="${recipient//[[:space:]]/}"
+    [[ -z "$recipient" || "$recipient" == \#* ]] && continue
+    if [[ ! "$recipient" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}$ ]]; then
+        echo "Skipping invalid recipient entry." >&2
+        failed=1
+        continue
+    fi
+    if {
+        printf 'From: Horizon AI <%s>\n' "$SENDER"
+        printf 'To: %s\n' "$recipient"
+        printf 'Subject: %s\n' "$SUBJECT"
+        printf 'MIME-Version: 1.0\n'
+        printf 'Content-Type: text/plain; charset=UTF-8\n'
+        printf '\n%s\n' "$BODY"
+    } | msmtp --file="$SMTP_CONFIG" --account="$SMTP_ACCOUNT" "$recipient"; then
+        echo "Notification submitted to configured recipient."
+        sent=$((sent + 1))
+    else
+        echo "Delivery failed for a recipient." >&2
+        failed=1
+    fi
+done < "$RECIPIENT_FILE"
+
+if [[ "$sent" -eq 0 || "$failed" -ne 0 ]]; then
+    echo "Email delivery incomplete." >&2
+    exit 1
+fi
